@@ -51,10 +51,13 @@ def test_translate_thought_chunk_to_reasoning() -> None:
 
 
 def test_translate_empty_text_yields_nothing() -> None:
-    assert _translate_update(
-        {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ""}},
-        {},
-    ) == []
+    assert (
+        _translate_update(
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ""}},
+            {},
+        )
+        == []
+    )
 
 
 def test_translate_tool_call_and_completion_pair() -> None:

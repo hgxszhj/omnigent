@@ -137,13 +137,12 @@ class AcpClient:
 
     async def start(self) -> None:
         """Spawn the ACP subprocess and begin the reader loop."""
-        env = self._env if self._env is not None else dict(os.environ)
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=env,
+            env=self._env,  # None → inherits parent env
             cwd=self._cwd,
         )
         self._reader_task = asyncio.create_task(self._reader_loop())

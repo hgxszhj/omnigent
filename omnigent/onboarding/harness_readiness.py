@@ -40,7 +40,7 @@ from omnigent.onboarding.provider_config import (
 # workflow's ``AgentHarnessType`` uses; executor-type spellings (``claude_sdk``
 # / ``agents_sdk``) and the ``claude`` alias normalize onto these first.
 _SDK_HARNESSES: frozenset[str] = frozenset(
-    {"claude-sdk", "openai-agents", "openai-agents-sdk", "antigravity"}
+    {"claude-sdk", "openai-agents", "openai-agents-sdk", "antigravity", "rovo-cli"}
 )
 
 # CLI-wrapping pi harnesses. Both the bare ``pi`` surface and the native

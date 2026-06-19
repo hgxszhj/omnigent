@@ -142,6 +142,8 @@ def test_configured_harness_map_covers_all_spellings(
         "antigravity",
         "agy",
         "google-antigravity",
+        # Rovo Dev ACP harness alias (canonical is rovo-cli).
+        "rovo",
     }
     assert set(result) == expected_keys
 

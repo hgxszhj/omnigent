@@ -245,12 +245,87 @@ def harness_cli_installed(key: str) -> bool:
     return shutil.which(spec.binary) is not None
 
 
+# The user-owned npm prefix a global install is redirected into when npm's
+# default prefix isn't writable. ``~/.local`` is chosen because its ``bin``
+# subdir is the conventional user bin dir — already on ``PATH`` for most shells,
+# and the very location Claude Code's own native installer targets — so the
+# linked CLI resolves without extra PATH surgery in the common case.
+def _user_npm_prefix() -> str:
+    """Return the user-owned npm prefix (``~/.local``) to fall back to."""
+    return os.path.expanduser(os.path.join("~", ".local"))
+
+
+def user_npm_prefix_bin_dir() -> str:
+    """Return the bin dir a fallback ``--prefix`` install links the CLI into.
+
+    ``~/.local/bin`` — where :func:`harness_install_command` redirects a global
+    install when npm's default prefix isn't writable. Callers use it to tell the
+    user to add the dir to ``PATH`` if the freshly installed CLI isn't resolved.
+    """
+    return os.path.join(_user_npm_prefix(), "bin")
+
+
+def _npm_global_prefix_writable() -> bool:
+    """Return whether ``npm install -g`` can write without ``sudo`` (no EACCES).
+
+    npm installs a global package's files under ``<prefix>/lib/node_modules``
+    and links its bin into ``<prefix>/bin``, where ``<prefix>`` is ``npm prefix
+    -g`` (e.g. ``/usr/local`` or a Homebrew/nvm dir). When that prefix is owned
+    by root — the default on many systems — ``npm install -g`` fails with an
+    ``EACCES`` permission error, the exact trap Anthropic's docs warn about
+    (don't ``sudo`` it). Probing the real write targets lets the install
+    redirect into a user-owned prefix *before* hitting that error.
+
+    Conservative on uncertainty: if the prefix can't be determined (npm absent
+    or the probe errors) it returns ``True`` so the caller attempts an ordinary
+    global install rather than needlessly diverting a working setup (nvm,
+    Docker-root, an owned Homebrew prefix).
+    """
+    try:
+        result = subprocess.run(
+            ["npm", "prefix", "-g"],
+            check=False,
+            timeout=30,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    prefix = result.stdout.strip()
+    if not prefix:
+        return True
+    # Both targets must be writable; check the nearest existing ancestor of each
+    # (npm creates the leaf dirs itself, so a missing leaf isn't a blocker).
+    for parts in (("lib", "node_modules"), ("bin",)):
+        probe = os.path.join(prefix, *parts)
+        while probe and not os.path.exists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        if not probe or not os.access(probe, os.W_OK):
+            return False
+    return True
+
+
 def harness_install_command(key: str) -> list[str]:
     """Return the argv that installs the harness CLI, e.g. ``npm install -g …``.
 
+    The CLI needs a *global* install, so the command keeps ``-g``. But for the
+    **Claude** harness (:data:`ANTHROPIC_FAMILY` — the one in the reported issue),
+    when npm's default global prefix isn't writable (a root-owned ``/usr/local``
+    &c., where a bare ``npm install -g`` dies with ``EACCES``), it appends
+    ``--prefix <user dir>`` to redirect the install into a user-owned prefix
+    (``~/.local``) — the npm-blessed way to avoid the permission error without
+    ``sudo``, which Anthropic's docs explicitly tell users not to use. Setups
+    whose global prefix is already writable (nvm, Docker-root, an owned Homebrew
+    prefix), and the other harnesses (Codex, Pi), get the unchanged bare command.
+
     :param key: A harness family or :data:`PI_KEY`.
     :returns: The install command, e.g.
-        ``["npm", "install", "-g", "@anthropic-ai/claude-code"]``.
+        ``["npm", "install", "-g", "@anthropic-ai/claude-code"]`` (writable
+        prefix) or, for Claude on an unwritable prefix, with ``["--prefix",
+        "/Users/you/.local"]`` appended.
     :raises KeyError: If *key* has no install spec (caller should gate on
         :func:`harness_install_spec`).
     :raises ValueError: If *key* has a spec but no npm ``package`` (a CLI
@@ -259,7 +334,10 @@ def harness_install_command(key: str) -> list[str]:
     package = _HARNESS_INSTALL[key].package
     if package is None:
         raise ValueError(f"{key!r} has no npm package; show its install_hint instead")
-    return ["npm", "install", "-g", package]
+    cmd = ["npm", "install", "-g", package]
+    if key == ANTHROPIC_FAMILY and not _npm_global_prefix_writable():
+        cmd += ["--prefix", _user_npm_prefix()]
+    return cmd
 
 
 def install_harness_cli(key: str) -> bool:
@@ -268,6 +346,14 @@ def install_harness_cli(key: str) -> bool:
     Shells out to :func:`harness_install_command` and re-checks
     :func:`harness_cli_installed`. Surfaces npm's own output (no capture) so a
     failing install is visible. Requires ``npm`` on ``PATH``.
+
+    When npm's default global prefix isn't writable the command redirects into a
+    user-owned prefix (see :func:`harness_install_command`), so the install
+    succeeds without ``sudo``. That fallback links the CLI into
+    :func:`user_npm_prefix_bin_dir` (``~/.local/bin``); if that dir isn't on
+    ``PATH`` the post-install :func:`harness_cli_installed` check returns
+    ``False`` even though the binary is on disk — callers can detect that case
+    and prompt the user to add the dir to ``PATH``.
 
     :param key: A harness family or :data:`PI_KEY`.
     :returns: ``True`` when the CLI is on ``PATH`` after the install attempt

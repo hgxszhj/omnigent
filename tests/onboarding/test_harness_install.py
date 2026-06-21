@@ -18,17 +18,49 @@ from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, OPENAI_FAMILY
         (hi.PI_KEY, "pi", "@earendil-works/pi-coding-agent"),
     ],
 )
-def test_install_spec_and_command(key: str, binary: str, package: str) -> None:
+def test_install_spec_and_command(
+    key: str, binary: str, package: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Each known harness maps to the ucode-matching binary + npm package.
 
     A drift in binary/package (e.g. a wrong npm name) would install the wrong
-    thing or check the wrong PATH entry — caught here.
+    thing or check the wrong PATH entry — caught here. The global prefix is
+    pinned writable so the command is the plain ``npm install -g`` form (the
+    not-writable redirect is covered separately).
     """
+    monkeypatch.setattr(hi, "_npm_global_prefix_writable", lambda: True)
     spec = hi.harness_install_spec(key)
     assert spec is not None
     assert spec.binary == binary
     assert spec.package == package
     assert hi.harness_install_command(key) == ["npm", "install", "-g", package]
+
+
+def test_install_command_redirects_to_user_prefix_when_global_unwritable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root-owned global prefix → the install redirects into ``~/.local``.
+
+    This is the permission-error fix: rather than letting ``npm install -g`` die
+    with EACCES on an unwritable prefix (and tempting a ``sudo`` the docs warn
+    against), the command appends ``--prefix ~/.local`` so the global install
+    lands in a user-owned dir. A regression here reintroduces the EACCES failure.
+    """
+    monkeypatch.setattr(hi, "_npm_global_prefix_writable", lambda: False)
+    cmd = hi.harness_install_command(ANTHROPIC_FAMILY)
+    assert cmd == [
+        "npm",
+        "install",
+        "-g",
+        "@anthropic-ai/claude-code",
+        "--prefix",
+        hi._user_npm_prefix(),
+    ]
+    # And the redirect never resorts to sudo.
+    assert "sudo" not in cmd
+    # The fallback bin dir the CLI links into is ~/.local/bin (what callers point
+    # the user's PATH at).
+    assert hi.user_npm_prefix_bin_dir().endswith("/.local/bin")
 
 
 def test_cursor_install_spec_is_login_only_no_npm() -> None:
@@ -212,6 +244,9 @@ def test_install_harness_cli_requires_npm(monkeypatch: pytest.MonkeyPatch) -> No
 def test_install_harness_cli_runs_npm_then_rechecks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Installs via ``npm install -g <package>`` and reports the post-install
     PATH state (True once the binary appears)."""
+    # Pin the writable-prefix probe so the command is the plain global form and
+    # the probe's own `npm prefix -g` doesn't show up in `calls`.
+    monkeypatch.setattr(hi, "_npm_global_prefix_writable", lambda: True)
     calls: list[list[str]] = []
     # npm present; the target binary appears only after the install runs.
     state = {"installed": False}
@@ -233,6 +268,124 @@ def test_install_harness_cli_runs_npm_then_rechecks(monkeypatch: pytest.MonkeyPa
 
     assert hi.install_harness_cli(OPENAI_FAMILY) is True
     assert calls == [["npm", "install", "-g", "@openai/codex"]]
+
+
+def test_install_harness_cli_redirects_claude_prefix_when_global_unwritable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude + unwritable global prefix → ``install_harness_cli`` runs the
+    redirected command (``--prefix ~/.local``), and the CLI resolves once that
+    dir is on PATH.
+
+    End-to-end proof that the EACCES fallback actually drives the Claude install,
+    not just the command string.
+    """
+    monkeypatch.setattr(hi, "_npm_global_prefix_writable", lambda: False)
+    calls: list[list[str]] = []
+    state = {"installed": False}
+
+    def _which(name: str) -> str | None:
+        if name == "npm":
+            return "/usr/bin/npm"
+        if name == "claude":
+            return "/home/u/.local/bin/claude" if state["installed"] else None
+        return None
+
+    def _run(argv: list[str], *, check: bool = False, timeout: float | None = None):
+        calls.append(argv)
+        state["installed"] = True
+        return subprocess.CompletedProcess(args=argv, returncode=0)
+
+    monkeypatch.setattr(hi.shutil, "which", _which)
+    monkeypatch.setattr(hi.subprocess, "run", _run)
+
+    assert hi.install_harness_cli(ANTHROPIC_FAMILY) is True
+    assert calls == [
+        [
+            "npm",
+            "install",
+            "-g",
+            "@anthropic-ai/claude-code",
+            "--prefix",
+            hi._user_npm_prefix(),
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    "key,package",
+    [
+        (OPENAI_FAMILY, "@openai/codex"),
+        (hi.PI_KEY, "@earendil-works/pi-coding-agent"),
+    ],
+)
+def test_non_claude_harness_stays_bare_even_when_global_unwritable(
+    key: str, package: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prefix redirect is scoped to Claude: Codex/Pi keep the bare ``npm
+    install -g`` even on an unwritable prefix.
+
+    Proves this PR is deliberately limited to the reported (Claude) harness — a
+    drift that started redirecting every harness would widen the change's blast
+    radius beyond what was approved.
+    """
+    monkeypatch.setattr(hi, "_npm_global_prefix_writable", lambda: False)
+    assert hi.harness_install_command(key) == ["npm", "install", "-g", package]
+
+
+def test_npm_global_prefix_writable_true_when_targets_writable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A writable ``<prefix>/lib/node_modules`` and ``<prefix>/bin`` → writable.
+
+    The happy path (nvm / owned Homebrew): no redirect, bare ``npm install -g``.
+    """
+    monkeypatch.setattr(
+        hi.subprocess,
+        "run",
+        lambda argv, **k: subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout="/home/u/.nvm/versions/node/v20\n", stderr=""
+        ),
+    )
+    monkeypatch.setattr(hi.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(hi.os, "access", lambda p, mode: True)
+    assert hi._npm_global_prefix_writable() is True
+
+
+def test_npm_global_prefix_unwritable_when_target_not_writable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root-owned prefix (``os.access`` denies write) → not writable → redirect.
+
+    This is the exact condition behind the user-reported EACCES on
+    ``npm install -g``.
+    """
+    monkeypatch.setattr(
+        hi.subprocess,
+        "run",
+        lambda argv, **k: subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout="/usr/local\n", stderr=""
+        ),
+    )
+    monkeypatch.setattr(hi.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(hi.os, "access", lambda p, mode: False)
+    assert hi._npm_global_prefix_writable() is False
+
+
+def test_npm_global_prefix_writable_assumed_when_probe_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``npm prefix -g`` failing to spawn → assume writable (status quo install).
+
+    Conservative default: don't divert a setup we can't read, since an
+    unnecessary ``--prefix`` could drop the binary somewhere not on PATH.
+    """
+
+    def _boom(argv: list[str], **k: object):
+        raise OSError("npm not spawnable")
+
+    monkeypatch.setattr(hi.subprocess, "run", _boom)
+    assert hi._npm_global_prefix_writable() is True
 
 
 def test_harness_login_skips_when_already_logged_in(monkeypatch: pytest.MonkeyPatch) -> None:

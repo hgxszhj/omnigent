@@ -23,6 +23,11 @@ export interface UserMessageNav {
 const SCROLL_SETTLE_MS = 120;
 // Absolute cap so a flash always happens even if scroll events never settle.
 const SCROLL_SETTLE_MAX_MS = 1200;
+// History pages can include images/files whose layout settles after the user
+// message bubble first mounts. Re-center the pinned target through that short
+// resize window so one click does not merely load history while a later click
+// performs the visible jump.
+const PINNED_JUMP_RETRY_DELAYS_MS = [0, 80, 250, 600] as const;
 
 let cancelPendingFlash: (() => void) | null = null;
 
@@ -40,22 +45,36 @@ function getScrollParent(node: Element): Element | null {
   return null;
 }
 
-function jumpTo(itemId: string, flash: (id: string) => void): void {
+/**
+ * Smooth-scroll the user message with this itemId into view and flash it
+ * once the scroll settles. Shared by the prev/next nav buttons and the
+ * pinned-message banner — `flash` is the chat store's `flashUserMessage`.
+ */
+export function jumpToUserMessage(
+  itemId: string,
+  flash: (id: string) => void,
+  {
+    warnIfMissing = true,
+    behavior = "smooth",
+  }: { warnIfMissing?: boolean; behavior?: ScrollBehavior } = {},
+): boolean {
   const el = document.querySelector(
     // CSS.escape is defensive — itemIds are alphanumeric today.
     `[data-user-message-id="${CSS.escape(itemId)}"]`,
   );
   if (!el) {
     // Fail loud: id exists in the list but DOM anchor is missing.
-    console.warn(`useUserMessageNav: no element for itemId=${itemId}`);
-    return;
+    if (warnIfMissing) {
+      console.warn(`jumpToUserMessage: no element for itemId=${itemId}`);
+    }
+    return false;
   }
 
   // Supersede the previous jump's pending flash so rapid nav only flashes
   // the message we finally land on.
   cancelPendingFlash?.();
 
-  el.scrollIntoView({ block: "center", behavior: "smooth" });
+  el.scrollIntoView({ block: "center", behavior });
 
   // Defer the flash until the smooth-scroll settles. On a long jump the
   // highlight would otherwise burn out before the message is on screen.
@@ -89,6 +108,36 @@ function jumpTo(itemId: string, flash: (id: string) => void): void {
   // each scroll event reschedules it while the smooth-scroll is in motion.
   settleTimer = window.setTimeout(finish, SCROLL_SETTLE_MS);
   maxTimer = window.setTimeout(finish, SCROLL_SETTLE_MAX_MS);
+  return true;
+}
+
+/**
+ * Keep a pinned-message target centered while newly loaded history settles.
+ * Returns a cleanup function for React effects that unmount or retarget.
+ */
+export function jumpToUserMessageAfterLayoutSettles(
+  itemId: string,
+  flash: (id: string) => void,
+  onDone: () => void,
+): () => void {
+  let cancelled = false;
+  const timers = PINNED_JUMP_RETRY_DELAYS_MS.map((delay, index) =>
+    window.setTimeout(() => {
+      if (cancelled) return;
+      jumpToUserMessage(itemId, flash, {
+        warnIfMissing: index === 0,
+        behavior: index === 0 ? "smooth" : "auto",
+      });
+      if (index === PINNED_JUMP_RETRY_DELAYS_MS.length - 1) onDone();
+    }, delay),
+  );
+
+  return () => {
+    cancelled = true;
+    for (const timer of timers) {
+      window.clearTimeout(timer);
+    }
+  };
 }
 
 export function useUserMessageNav(userMessageIds: readonly string[]): UserMessageNav {
@@ -109,7 +158,7 @@ export function useUserMessageNav(userMessageIds: readonly string[]): UserMessag
       ? userMessageIds[userMessageIds.length - 1]
       : userMessageIds[currentIndex - 1];
     setAnchorId(target);
-    jumpTo(target, flashUserMessage);
+    jumpToUserMessage(target, flashUserMessage);
   }, [userMessageIds, currentIndex, outside, flashUserMessage]);
 
   const goNext = useCallback(() => {
@@ -117,7 +166,7 @@ export function useUserMessageNav(userMessageIds: readonly string[]): UserMessag
     if (currentIndex >= userMessageIds.length - 1) return;
     const target = userMessageIds[currentIndex + 1];
     setAnchorId(target);
-    jumpTo(target, flashUserMessage);
+    jumpToUserMessage(target, flashUserMessage);
   }, [userMessageIds, currentIndex, outside, flashUserMessage]);
 
   // Stable identity so consumers can put the return value in an

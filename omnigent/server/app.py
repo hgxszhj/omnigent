@@ -715,6 +715,75 @@ def _ensure_default_polly_agent(
     )
 
 
+# Managed-sandbox orphan reconciler cadence. The min-age guard must exceed the
+# managed-launch online window (MANAGED_HOST_ONLINE_TIMEOUT_S) plus launch slack,
+# so a Pod still mid-launch (provisioned, host not yet registered) is never
+# reaped out from under its own launch.
+_ORPHAN_RECONCILE_INTERVAL_S: float = 300.0
+_ORPHAN_RECONCILE_MIN_AGE_S: float = 600.0
+
+
+def _run_kubernetes_orphan_sweep(
+    sandbox_config: ManagedSandboxConfig, host_store: HostStore, min_age_s: float
+) -> int:
+    """
+    Run one orphan-sandbox sweep: delete managed runner Pods no host row references.
+
+    Synchronous (provider SDK calls), so the reconcile loop runs it on a worker
+    thread. Builds a fresh launcher — matching the per-op launcher lifecycle used
+    elsewhere — and closes it afterwards.
+
+    :param sandbox_config: The deployment's managed-sandbox config.
+    :param host_store: Store whose managed host rows define the live set.
+    :param min_age_s: Minimum sandbox age before it is eligible for deletion.
+    :returns: The number of orphan sandboxes deleted.
+    """
+    provider = sandbox_config.provider
+    if provider is None:
+        return 0
+    launcher = sandbox_config.launcher_factory()
+    try:
+        live = host_store.managed_sandbox_ids(provider)
+        return launcher.reap_orphan_sandboxes(live, min_age_s=min_age_s)
+    finally:
+        launcher.close()
+
+
+async def _reconcile_managed_sandboxes_periodically(
+    sandbox_config: ManagedSandboxConfig,
+    host_store: HostStore,
+    *,
+    interval_s: float,
+    min_age_s: float,
+) -> None:
+    """
+    Periodically delete orphan managed runner sandboxes.
+
+    Reaps sandboxes a server crash between ``provision`` and host-row
+    registration left with no host row, no token — nothing else removes them
+    (see the kubernetes launcher's ``reap_orphan_sandboxes``). Each sweep is
+    best-effort: the launcher logs its own granular list / delete failures, and
+    a transient build / store error is swallowed so the loop survives to retry
+    next interval. Cancelled on shutdown by the lifespan.
+
+    :param sandbox_config: The deployment's managed-sandbox config.
+    :param host_store: Store whose managed host rows define the live set.
+    :param interval_s: Seconds between sweeps.
+    :param min_age_s: Minimum sandbox age before it is eligible for deletion.
+    """
+    while True:
+        await asyncio.sleep(interval_s)
+        # Best-effort: a per-sweep error must not kill the reconciler. The
+        # launcher reports granular failures itself; suppress lets asyncio
+        # cancellation (a BaseException) through to stop the loop on shutdown.
+        with suppress(Exception):
+            deleted = await asyncio.to_thread(
+                _run_kubernetes_orphan_sweep, sandbox_config, host_store, min_age_s
+            )
+            if deleted:
+                _logger.info("managed-sandbox reconcile: reaped %d orphan sandbox(es)", deleted)
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -972,12 +1041,33 @@ def create_app(
                 otel_publisher=server_metrics_otel,
             )
         )
+        # Periodically reap orphan managed runner Pods (kubernetes only) — those
+        # a server crash between provision() and host-row registration left with
+        # no row / token, which nothing else removes.
+        reconcile_task: asyncio.Task[None] | None = None
+        if (
+            sandbox_config is not None
+            and host_store is not None
+            and sandbox_config.provider == "kubernetes"
+        ):
+            reconcile_task = asyncio.create_task(
+                _reconcile_managed_sandboxes_periodically(
+                    sandbox_config,
+                    host_store,
+                    interval_s=_ORPHAN_RECONCILE_INTERVAL_S,
+                    min_age_s=_ORPHAN_RECONCILE_MIN_AGE_S,
+                )
+            )
         try:
             yield
         finally:
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
+            if reconcile_task is not None:
+                reconcile_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await reconcile_task
             # Stop in-flight background managed-sandbox launches so a
             # slow provision doesn't outlive the ASGI shutdown (the
             # sandbox itself, if already provisioned, is reaped by the

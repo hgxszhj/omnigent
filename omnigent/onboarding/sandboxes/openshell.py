@@ -40,7 +40,7 @@ from __future__ import annotations
 import logging
 import os
 import shlex
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, ClassVar, TypeVar
 
@@ -378,7 +378,12 @@ class OpenShellSandboxLauncher(SandboxLauncher):
         )
 
     def run_background(
-        self, sandbox_id: str, command: str, *, log_path: str = "/tmp/omnigent-host.log"
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        log_path: str = "/tmp/omnigent-host.log",
+        secret_env: Mapping[str, str] | None = None,
     ) -> RemoteCommandResult:
         """Hold *command* on a long-lived exec stream instead of detaching.
 
@@ -386,7 +391,15 @@ class OpenShellSandboxLauncher(SandboxLauncher):
         base class's ``setsid nohup`` detach pattern doesn't work. Instead
         the command runs in the foreground of an ``exec_stream`` drained on
         a daemon thread — the stream stays open for the process's lifetime.
+
+        *secret_env* is inlined as ``KEY=<quoted value>`` like the base
+        launcher: OpenShell's exec transport does not record the command on
+        an audit-logged surface (only the kubernetes provider overrides this
+        to deliver secrets out of band).
         """
+        if secret_env:
+            prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in secret_env.items())
+            command = f"{prefix} {command}"
         bg_command = f"{command} > {log_path} 2>&1 < /dev/null"
         self._openshell().exec_background(
             sandbox_id, ["bash", "-lc", bg_command], timeout=_FOREGROUND_TIMEOUT_S

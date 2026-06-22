@@ -521,6 +521,27 @@ class HostStore:
                 return None
             return _row_to_host(row)
 
+    def managed_sandbox_ids(self, provider: str) -> set[str]:
+        """
+        Return the sandbox ids of every managed host backed by *provider*.
+
+        Spans all owners — the kubernetes orphan-Pod reconciler uses it to
+        compute the set of sandboxes still referenced by a host row, so it
+        deletes only Pods that no row references (e.g. one a server crash
+        between :meth:`register_managed_host` and ``provision`` left behind).
+
+        :param provider: Sandbox provider name, e.g. ``"kubernetes"``.
+        :returns: The set of non-null ``sandbox_id`` values for that provider.
+        """
+        with self._session() as session:
+            rows = session.execute(
+                select(SqlHost.sandbox_id).where(
+                    SqlHost.sandbox_provider == provider,
+                    SqlHost.sandbox_id.is_not(None),
+                )
+            ).all()
+        return {row[0] for row in rows if row[0]}
+
     def register_managed_host(
         self,
         *,

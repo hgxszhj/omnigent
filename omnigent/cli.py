@@ -7607,10 +7607,21 @@ def _configure_harness_add(family: str | None = None) -> str | None:
         name = f"{cli_name}-subscription"
         entry = build_subscription_provider_entry(cli_name)
 
-    elif kind == "gateway":
-        name = prompt_text("Name for this gateway", default="gateway")
-        base_url = prompt_text("Gateway base_url (OpenAI/Anthropic-compatible)")
-        pasted = prompt_text("Gateway API key", hide_input=True)
+    elif kind in ("gateway", "litellm"):
+        is_litellm_kind = kind == "litellm"
+        if is_litellm_kind:
+            _default_name = "litellm"
+            _url_prompt = "LiteLLM proxy URL"
+            _key_prompt = "LiteLLM proxy API key"
+            _name_prompt = "Name for this LiteLLM gateway"
+        else:
+            _default_name = "gateway"
+            _url_prompt = "Gateway base_url (OpenAI/Anthropic-compatible)"
+            _key_prompt = "Gateway API key"
+            _name_prompt = "Name for this gateway"
+        name = prompt_text(_name_prompt, default=_default_name)
+        base_url = prompt_text(_url_prompt)
+        pasted = prompt_text(_key_prompt, hide_input=True)
         secret_store.store_secret(name, pasted)
         # Which harness surfaces — one clear pick instead of two y/n prompts.
         # (These are *harness* surfaces: Codex/OpenAI → codex + openai-agents;
@@ -7660,23 +7671,84 @@ def _configure_harness_add(family: str | None = None) -> str | None:
         # user can type any gateway model id.
         from omnigent.onboarding.providers import default_chat_model
 
+        # For LiteLLM gateways, discover models via /v1/models so the
+        # user picks from a list instead of guessing model names.
+        is_litellm = "litellm" in chosen.label.lower()
+        discovered_models: list[str] = []
+        if is_litellm:
+            try:
+                import httpx as _httpx
+
+                resp = _httpx.get(
+                    f"{base_url.rstrip('/')}/v1/models",
+                    headers={"Authorization": f"Bearer {pasted}"},
+                    timeout=5.0,
+                )
+                if resp.status_code == 200:
+                    for m in resp.json().get("data", []):
+                        discovered_models.append(m["id"])
+            except (OSError, KeyError, ValueError):
+                pass
+
+        # Split discovered models by family so each harness only sees
+        # relevant models (e.g. Claude harness sees anthropic/claude-*,
+        # Codex harness sees gpt-*/o3-*/etc.).
+        _ANTHROPIC_PREFIXES = ("anthropic/", "claude")
+        _anthropic_models = [
+            m
+            for m in discovered_models
+            if any(m.lower().startswith(p) for p in _ANTHROPIC_PREFIXES)
+        ]
+        _openai_models = [m for m in discovered_models if m not in _anthropic_models]
+
         models: dict[str, str] = {}
-        if OPENAI_FAMILY in families:
-            models[OPENAI_FAMILY] = prompt_text(
-                "Default model for the Codex / OpenAI surface",
-                default=default_chat_model("openrouter"),
-            ).strip()
-        if ANTHROPIC_FAMILY in families:
-            models[ANTHROPIC_FAMILY] = prompt_text(
-                "Default model for the Claude surface (the gateway's Claude model id)"
-            ).strip()
-        entry = build_gateway_provider_entry(
-            base_url=base_url,
-            api_key_ref=f"keychain:{name}",
-            families=families,
-            wire_api=wire_api,
-            models=models,
-        )
+        if discovered_models:
+            if OPENAI_FAMILY in families:
+                _family_models = _openai_models or discovered_models
+                _model_choice = select(
+                    "Default model for the Codex / OpenAI surface",
+                    _family_models,
+                    clear_on_exit=True,
+                )
+                if _model_choice >= 0:
+                    models[OPENAI_FAMILY] = _family_models[_model_choice]
+            if ANTHROPIC_FAMILY in families:
+                _family_models = _anthropic_models or discovered_models
+                _model_choice = select(
+                    "Default model for the Claude surface",
+                    _family_models,
+                    clear_on_exit=True,
+                )
+                if _model_choice >= 0:
+                    models[ANTHROPIC_FAMILY] = _family_models[_model_choice]
+        else:
+            if OPENAI_FAMILY in families:
+                models[OPENAI_FAMILY] = prompt_text(
+                    "Default model for the Codex / OpenAI surface",
+                    default=default_chat_model("openrouter"),
+                ).strip()
+            if ANTHROPIC_FAMILY in families:
+                models[ANTHROPIC_FAMILY] = prompt_text(
+                    "Default model for the Claude surface (the gateway's Claude model id)"
+                ).strip()
+        if is_litellm_kind:
+            from omnigent.onboarding.configure_models import build_litellm_provider_entry
+
+            entry = build_litellm_provider_entry(
+                base_url=base_url,
+                api_key_ref=f"keychain:{name}",
+                families=families,
+                wire_api=wire_api,
+                models=models,
+            )
+        else:
+            entry = build_gateway_provider_entry(
+                base_url=base_url,
+                api_key_ref=f"keychain:{name}",
+                families=families,
+                wire_api=wire_api,
+                models=models,
+            )
 
     else:  # databricks
         # Gate on the `databricks` extra: a `kind: databricks` provider mints

@@ -32,7 +32,7 @@ stores into ``create_app``):
    ``<data_dir>/config.yaml``)::
 
        sandbox:
-         provider: modal          # lakebox|modal|daytona|boxlite|cwsandbox|islo|e2b|openshell
+         provider: modal  # lakebox|modal|daytona|boxlite|cwsandbox|islo|e2b|openshell|kubernetes
          server_url: https://omnigent.example.com
          modal:                   # optional block
            image: docker.io/me/omnigent-host:latest  # default: official image
@@ -65,6 +65,17 @@ stores into ``create_app``):
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES injected
                                              # as sandbox env
            cluster: my-gateway              # optional OpenShell gateway name
+         kubernetes:              # optional block (provider: kubernetes)
+           image: ghcr.io/me/omnigent-host:latest  # default: official image
+           namespace: omnigent-sandboxes     # runner-Pod namespace
+                                             # (default; the dedicated ns
+                                             # the overlay grants rights in)
+           secret_name: omnigent-creds       # K8s Secret projected into
+                                             # every Pod via envFrom
+                                             # (harness LLM keys, GIT_TOKEN)
+           service_account: omnigent-runner  # ServiceAccount Pods run as
+           node_selector:                    # extra node selector labels
+             disktype: ssd                   # merged with arch=amd64
 
    The image defaults to the official prebaked host image
    (``ghcr.io/omnigent-ai/omnigent-host:latest``; see
@@ -80,8 +91,13 @@ stores into ``create_app``):
    it connects to the gateway made active with ``openshell gateway
    select`` (``$OPENSHELL_GATEWAY`` / ``~/.config/openshell/active_gateway``,
    or ``sandbox.openshell.cluster``), so the server process needs
-   OpenShell gateway access. ``modal``, ``daytona``, ``cwsandbox``,
-   ``islo``, and ``openshell`` have managed-launch support; ``lakebox``
+   OpenShell gateway access. The Kubernetes launcher authenticates
+   from the server pod's in-cluster ServiceAccount (or a kubeconfig out
+   of cluster), so it needs no API key in this file either; harness
+   credentials ride a pre-created Secret named by
+   ``sandbox.kubernetes.secret_name``. ``modal``, ``daytona``,
+   ``cwsandbox``, ``islo``, ``e2b``, ``openshell``, and ``kubernetes``
+   have managed-launch support; ``lakebox``
    parses but rejects at launch.
 
 2. **Direct construction** (embedding deployments): build
@@ -136,10 +152,20 @@ _logger = logging.getLogger(__name__)
 # ManagedSandboxConfig directly are not constrained by either set —
 # their launcher factory IS the support.)
 SUPPORTED_SANDBOX_PROVIDERS: frozenset[str] = frozenset(
-    {"lakebox", "modal", "daytona", "boxlite", "cwsandbox", "islo", "e2b", "openshell"}
+    {
+        "lakebox",
+        "modal",
+        "daytona",
+        "boxlite",
+        "cwsandbox",
+        "islo",
+        "e2b",
+        "openshell",
+        "kubernetes",
+    }
 )
 PROVIDERS_WITH_MANAGED_LAUNCH: frozenset[str] = frozenset(
-    {"modal", "daytona", "boxlite", "cwsandbox", "islo", "e2b", "openshell"}
+    {"modal", "daytona", "boxlite", "cwsandbox", "islo", "e2b", "openshell", "kubernetes"}
 )
 
 # How long a managed launch waits for the sandboxed host to register
@@ -185,6 +211,14 @@ ISLO_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
 # sandbox re-authenticating across tunnel reconnects while still expiring
 # tokens of sandboxes nobody deleted. A relaunch mints a fresh token.
 OPENSHELL_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
+
+# Launch-token lifetime for the YAML kubernetes path. Sandbox Pods have
+# no platform lifetime cap (they run until managed teardown deletes
+# them), so the bound is policy, not platform: the same 7-day policy
+# bound as Daytona/Islo keeps a long-lived Pod re-authenticating its
+# tunnel across reconnects while still expiring tokens of sandboxes
+# nobody deleted. A relaunch mints a fresh token + expiry.
+KUBERNETES_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
 
 # The cwsandbox launch-token TTL is NOT a constant: CW Sandbox's lifetime is
 # operator-overridable (OMNIGENT_CWSANDBOX_MAX_LIFETIME_S), so the TTL is
@@ -678,6 +712,19 @@ def parse_sandbox_config(raw: object) -> ManagedSandboxConfig | None:
             cluster=_parse_provider_string(raw, "openshell", "cluster"),
         )
         token_ttl_s = OPENSHELL_MANAGED_TOKEN_TTL_S
+    elif provider == "kubernetes":
+        launcher_factory = _kubernetes_launcher_factory(
+            image=_parse_provider_image(raw, "kubernetes"),
+            env=_parse_provider_env(raw, "kubernetes"),
+            namespace=_parse_provider_string(raw, "kubernetes", "namespace"),
+            secret_name=_parse_provider_string(raw, "kubernetes", "secret_name"),
+            service_account=_parse_provider_string(raw, "kubernetes", "service_account"),
+            node_selector=_parse_provider_str_mapping(raw, "kubernetes", "node_selector"),
+            kubeconfig=_parse_provider_string(raw, "kubernetes", "kubeconfig"),
+            in_cluster=_parse_provider_bool(raw, "kubernetes", "in_cluster"),
+            resources=_parse_kubernetes_resources(raw),
+        )
+        token_ttl_s = KUBERNETES_MANAGED_TOKEN_TTL_S
     else:
         launcher_factory = _unsupported_launcher_factory(provider)
         # Never consulted (the factory rejects before any token is
@@ -1301,6 +1348,159 @@ def _openshell_launcher_factory(
     return _build
 
 
+# RFC 1123 DNS subdomain (namespace / Secret / ServiceAccount names) and
+# Kubernetes label key/value syntax. Validated at parse time so an operator
+# typo fails server startup with a clear message instead of surfacing as an
+# apiserver 422 on the first managed launch.
+_DNS1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+# A DNS-1123 subdomain is dot-separated DNS-1123 labels — each segment is
+# validated, so "a..b" / "a.-b" / "-a" are rejected (a single char class with
+# a literal dot would have let them through).
+_DNS1123_SUBDOMAIN_RE = re.compile(
+    r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+)
+_K8S_LABEL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$")
+# Kubernetes resource quantity: a signed number (int / decimal / scientific)
+# with an optional decimalSI (m, k, M, G, T, P, E) or binarySI (Ki..Ei) suffix.
+# Validated at parse so a typo (e.g. "2gb", "five") fails startup instead of
+# 422-ing the apiserver on the first managed launch.
+_K8S_QUANTITY_RE = re.compile(
+    r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?(m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+)
+
+
+def _validate_dns1123_label(value: str | None, field: str) -> None:
+    """Reject a ``sandbox.kubernetes.<field>`` that is not a DNS-1123 label."""
+    if value is None:
+        return
+    # fullmatch, not match: ``$`` also matches just before a trailing newline,
+    # so match() would accept e.g. "ns\n" (the kubernetes launcher's env-var
+    # name validator uses fullmatch for the same reason — keep them in lockstep).
+    if len(value) > 63 or not _DNS1123_LABEL_RE.fullmatch(value):
+        raise ValueError(
+            f"server config 'sandbox.kubernetes.{field}' is not a valid "
+            f"Kubernetes name (RFC 1123 DNS label, max 63 chars): {value!r}"
+        )
+
+
+def _validate_dns1123_subdomain(value: str | None, field: str) -> None:
+    """Reject a ``sandbox.kubernetes.<field>`` that is not a DNS-1123 subdomain."""
+    if value is None:
+        return
+    # fullmatch, not match: see _validate_dns1123_label — guards against a
+    # trailing newline satisfying the ``$`` anchor.
+    if len(value) > 253 or not _DNS1123_SUBDOMAIN_RE.fullmatch(value):
+        raise ValueError(
+            f"server config 'sandbox.kubernetes.{field}' is not a valid "
+            f"Kubernetes name (RFC 1123 DNS subdomain): {value!r}"
+        )
+
+
+def _validate_label_key(key: str) -> bool:
+    """Return whether *key* is a valid Kubernetes label key (optional prefix)."""
+    prefix, slash, name = key.rpartition("/")
+    if slash and (not prefix or len(prefix) > 253 or not _DNS1123_SUBDOMAIN_RE.match(prefix)):
+        return False
+    return bool(name) and len(name) <= 63 and bool(_K8S_LABEL_SEGMENT_RE.match(name))
+
+
+def _validate_kubernetes_identifiers(
+    namespace: str | None,
+    secret_name: str | None,
+    service_account: str | None,
+    node_selector: dict[str, str] | None,
+) -> None:
+    """
+    Validate the YAML ``sandbox.kubernetes`` identifiers at parse time.
+
+    :raises ValueError: When a name is not an RFC 1123 DNS subdomain or a
+        node-selector entry is not a valid Kubernetes label key/value.
+    """
+    # Namespace is a DNS-1123 LABEL (no dots); Secret/ServiceAccount names are
+    # DNS-1123 subdomains.
+    _validate_dns1123_label(namespace, "namespace")
+    _validate_dns1123_subdomain(secret_name, "secret_name")
+    _validate_dns1123_subdomain(service_account, "service_account")
+    for key, value in (node_selector or {}).items():
+        if not _validate_label_key(key):
+            raise ValueError(
+                f"server config 'sandbox.kubernetes.node_selector' has an "
+                f"invalid label key: {key!r}"
+            )
+        if value and (len(value) > 63 or not _K8S_LABEL_SEGMENT_RE.match(value)):
+            raise ValueError(
+                f"server config 'sandbox.kubernetes.node_selector[{key}]' has "
+                f"an invalid label value: {value!r}"
+            )
+
+
+def _kubernetes_launcher_factory(
+    *,
+    image: str | None,
+    env: list[str] | None,
+    namespace: str | None,
+    secret_name: str | None,
+    service_account: str | None,
+    node_selector: dict[str, str] | None,
+    kubeconfig: str | None,
+    in_cluster: bool | None,
+    resources: dict[str, object] | None,
+) -> Callable[[], SandboxLauncher]:
+    """
+    Build the launcher factory for the YAML ``provider: kubernetes`` path.
+
+    :param image: Registry image reference with omnigent pre-installed,
+        e.g. ``"ghcr.io/me/omnigent-host:latest"``, or ``None`` to use
+        the official prebaked host image (env-overridable; see
+        :class:`omnigent.onboarding.sandboxes.kubernetes.KubernetesSandboxLauncher`).
+    :param env: Names of server-process environment variables injected
+        into every sandbox Pod as literal ``env``, e.g.
+        ``["OPENAI_API_KEY", "GIT_TOKEN"]``, or ``None`` to resolve from
+        the launcher's env-var fallback / inject nothing. Prefer
+        *secret_name* for actual credentials.
+    :param namespace: Namespace to create Pods in, or ``None`` to resolve
+        from the launcher's env-var fallback / default.
+    :param secret_name: Pre-created Kubernetes Secret projected into every
+        Pod via ``envFrom`` (harness LLM credentials), or ``None`` to
+        resolve from the launcher's env-var fallback / attach no Secret.
+    :param service_account: ServiceAccount the Pods run as, or ``None`` to
+        resolve from the launcher's env-var fallback / default.
+    :param node_selector: Extra node selector labels merged with the
+        mandatory ``kubernetes.io/arch: amd64`` constraint, or ``None``
+        for none.
+    :param kubeconfig: Explicit kubeconfig path for the out-of-cluster
+        config fallback, or ``None`` to resolve from the launcher's
+        env-var fallback / the ambient kubeconfig.
+    :param in_cluster: Force the cluster-config source — ``True`` for
+        in-cluster ServiceAccount only, ``False`` for kubeconfig only, or
+        ``None`` to try in-cluster then fall back to kubeconfig.
+    :param resources: Validated ``sandbox.kubernetes.resources`` block
+        (``requests`` / ``limits`` with ``cpu`` / ``memory``), or ``None``
+        for the built-in defaults.
+    :returns: A factory producing parameterized Kubernetes launchers.
+    :raises ValueError: When a name or node-selector label is malformed.
+    """
+    _validate_kubernetes_identifiers(namespace, secret_name, service_account, node_selector)
+
+    def _build() -> SandboxLauncher:
+        """Construct the Kubernetes launcher (lazy SDK import inside)."""
+        from omnigent.onboarding.sandboxes.kubernetes import KubernetesSandboxLauncher
+
+        return KubernetesSandboxLauncher(
+            image=image,
+            env=env,
+            namespace=namespace,
+            secret_name=secret_name,
+            service_account=service_account,
+            node_selector=node_selector,
+            kubeconfig=kubeconfig,
+            in_cluster=in_cluster,
+            resources=resources,
+        )
+
+    return _build
+
+
 def _parse_provider_section(raw: dict[str, object], provider: str) -> dict[str, object] | None:
     """
     Extract a provider-specific optional config block.
@@ -1316,6 +1516,67 @@ def _parse_provider_section(raw: dict[str, object], provider: str) -> dict[str, 
     if not isinstance(section, dict):
         raise ValueError(f"server config 'sandbox.{provider}' must be a mapping")
     return section
+
+
+def _parse_kubernetes_resources(raw: dict[str, object]) -> dict[str, object] | None:
+    """
+    Extract and validate the optional ``sandbox.kubernetes.resources`` block.
+
+    Shape: ``{requests?: {cpu?, memory?}, limits?: {cpu?, memory?}}`` — every
+    level optional, each ``cpu`` / ``memory`` a non-empty Kubernetes quantity
+    string (e.g. ``"500m"`` / ``"2Gi"``). Validated at parse time so an
+    operator typo fails server startup instead of the first managed launch.
+    An omitted field keeps the launcher's built-in default.
+
+    :param raw: The raw ``sandbox`` mapping.
+    :returns: The validated resources block, or ``None`` when omitted.
+    :raises ValueError: When the block or any field has the wrong shape.
+    """
+    section = _parse_provider_section(raw, "kubernetes")
+    if section is None:
+        return None
+    value = section.get("resources")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(
+            "server config 'sandbox.kubernetes.resources' must be a mapping with "
+            "optional 'requests' / 'limits' blocks"
+        )
+    normalized: dict[str, object] = {}
+    for tier, tier_value in value.items():
+        if tier not in ("requests", "limits"):
+            raise ValueError(
+                f"server config 'sandbox.kubernetes.resources' has an unknown key "
+                f"{tier!r} (expected 'requests' or 'limits')"
+            )
+        if not isinstance(tier_value, dict):
+            raise ValueError(
+                f"server config 'sandbox.kubernetes.resources.{tier}' must be a "
+                "mapping of 'cpu' / 'memory' to quantity strings"
+            )
+        norm_tier: dict[str, str] = {}
+        for field, field_value in tier_value.items():
+            if field not in ("cpu", "memory"):
+                raise ValueError(
+                    f"server config 'sandbox.kubernetes.resources.{tier}' has an "
+                    f"unknown key {field!r} (expected 'cpu' or 'memory')"
+                )
+            if not isinstance(field_value, str) or not field_value.strip():
+                raise ValueError(
+                    f"server config 'sandbox.kubernetes.resources.{tier}.{field}' "
+                    "must be a non-empty quantity string, e.g. '500m' or '2Gi'"
+                )
+            quantity = field_value.strip()
+            if not _K8S_QUANTITY_RE.match(quantity):
+                raise ValueError(
+                    f"server config 'sandbox.kubernetes.resources.{tier}.{field}' "
+                    f"is not a valid Kubernetes quantity: {field_value!r} "
+                    "(e.g. '500m', '2', '1Gi')"
+                )
+            norm_tier[field] = quantity
+        normalized[tier] = norm_tier
+    return normalized
 
 
 def _parse_provider_image(raw: dict[str, object], provider: str) -> str | None:
@@ -1417,6 +1678,61 @@ def _parse_provider_positive_int(raw: dict[str, object], provider: str, key: str
     return value
 
 
+def _parse_provider_bool(raw: dict[str, object], provider: str, key: str) -> bool | None:
+    """
+    Extract and validate an optional boolean provider field.
+
+    :param raw: The raw ``sandbox`` mapping.
+    :param provider: Provider block name, e.g. ``"kubernetes"``.
+    :param key: Field name under the provider block, e.g. ``"in_cluster"``.
+    :returns: The boolean, or ``None`` when omitted.
+    :raises ValueError: When the field is present but is not a real
+        boolean (a YAML ``"true"`` string or an int are rejected — a
+        silently-coerced flag would change the cluster-config source).
+    """
+    section = _parse_provider_section(raw, provider)
+    if section is None:
+        return None
+    value = section.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ValueError(f"server config 'sandbox.{provider}.{key}' must be a boolean")
+    return value
+
+
+def _parse_provider_str_mapping(
+    raw: dict[str, object], provider: str, key: str
+) -> dict[str, str] | None:
+    """
+    Extract and validate an optional provider string→string mapping field.
+
+    :param raw: The raw ``sandbox`` mapping.
+    :param provider: Provider block name, e.g. ``"kubernetes"``.
+    :param key: Field name under the provider block, e.g.
+        ``"node_selector"``.
+    :returns: The validated mapping, or ``None`` when omitted.
+    :raises ValueError: When the provider block or field is present but
+        not a mapping, or any key/value is not a non-empty string.
+    """
+    section = _parse_provider_section(raw, provider)
+    if section is None:
+        return None
+    value = section.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not all(
+        isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+        for k, v in value.items()
+    ):
+        raise ValueError(
+            f"server config 'sandbox.{provider}.{key}' must be a mapping of "
+            "non-empty string keys to non-empty string values, e.g. "
+            "{'disktype': 'ssd'}"
+        )
+    return {k.strip(): v.strip() for k, v in value.items()}
+
+
 async def launch_managed_host(
     *,
     config: ManagedSandboxConfig,
@@ -1469,26 +1785,32 @@ async def launch_managed_host(
     # table PK, so embed the host_id's leading hex for uniqueness
     # across a user's managed sandboxes.
     host_name = f"managed-{host_id[len('host_') : len('host_') + 8]}"
+    # try/finally so the launcher's connection pool is released on BOTH the
+    # success and the failure path: a successful launch
+    # discards this launcher, and terminate later builds a different one.
     try:
-        await asyncio.to_thread(launcher.prepare)
-        sandbox_id = await asyncio.to_thread(launcher.provision, host_name)
-    except click.ClickException as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"managed sandbox launch failed: {exc.message}",
-        ) from exc
-    workspace = await _arm_and_start_host(
-        launcher=launcher,
-        config=config,
-        host_store=host_store,
-        host_id=host_id,
-        host_name=host_name,
-        owner=owner,
-        sandbox_id=sandbox_id,
-        repo=repo,
-        on_stage=on_stage,
-    )
-    return ManagedHostLaunch(host_id=host_id, workspace=workspace)
+        try:
+            await asyncio.to_thread(launcher.prepare)
+            sandbox_id = await asyncio.to_thread(launcher.provision, host_name)
+        except click.ClickException as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"managed sandbox launch failed: {exc.message}",
+            ) from exc
+        workspace = await _arm_and_start_host(
+            launcher=launcher,
+            config=config,
+            host_store=host_store,
+            host_id=host_id,
+            host_name=host_name,
+            owner=owner,
+            sandbox_id=sandbox_id,
+            repo=repo,
+            on_stage=on_stage,
+        )
+        return ManagedHostLaunch(host_id=host_id, workspace=workspace)
+    finally:
+        await asyncio.to_thread(launcher.close)
 
 
 async def relaunch_managed_host(
@@ -1541,31 +1863,40 @@ async def relaunch_managed_host(
                 "was launched with is no longer configured on this server"
             ),
         )
-    # The old generation is normally already dead (that is why we are
-    # here), but terminate defensively so a transient tunnel outage
-    # can never leave two live sandboxes claiming one host identity.
-    await _terminate_sandbox_best_effort(launcher, host)
+    # try/finally so the launcher's connection pool is released on BOTH the
+    # success and the failure path: the same launcher is
+    # reused for the defensive terminate AND the fresh provision, then
+    # discarded on success.
     try:
-        await asyncio.to_thread(launcher.prepare)
-        sandbox_id = await asyncio.to_thread(launcher.provision, host.name)
-    except click.ClickException as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"managed sandbox relaunch failed: {exc.message}",
-        ) from exc
-    workspace = await _arm_and_start_host(
-        launcher=launcher,
-        config=config,
-        host_store=host_store,
-        host_id=host.host_id,
-        host_name=host.name,
-        owner=host.owner,
-        sandbox_id=sandbox_id,
-        repo=repo,
-        on_stage=on_stage,
-        keep_host_on_failure=True,
-    )
-    return ManagedHostLaunch(host_id=host.host_id, workspace=workspace)
+        # The old generation is normally already dead (that is why we are
+        # here), but terminate defensively so a transient tunnel outage
+        # can never leave two live sandboxes claiming one host identity.
+        await _terminate_sandbox_best_effort(
+            launcher, host.sandbox_id, host.sandbox_provider, host.host_id
+        )
+        try:
+            await asyncio.to_thread(launcher.prepare)
+            sandbox_id = await asyncio.to_thread(launcher.provision, host.name)
+        except click.ClickException as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"managed sandbox relaunch failed: {exc.message}",
+            ) from exc
+        workspace = await _arm_and_start_host(
+            launcher=launcher,
+            config=config,
+            host_store=host_store,
+            host_id=host.host_id,
+            host_name=host.name,
+            owner=host.owner,
+            sandbox_id=sandbox_id,
+            repo=repo,
+            on_stage=on_stage,
+            keep_host_on_failure=True,
+        )
+        return ManagedHostLaunch(host_id=host.host_id, workspace=workspace)
+    finally:
+        await asyncio.to_thread(launcher.close)
 
 
 async def _arm_and_start_host(
@@ -1617,17 +1948,20 @@ async def _arm_and_start_host(
         registration fails.
     """
     token = secrets.token_urlsafe(32)
-    record = await asyncio.to_thread(
-        host_store.register_managed_host,
-        host_id=host_id,
-        name=host_name,
-        owner=owner,
-        token=token,
-        provider=launcher.provider,
-        sandbox_id=sandbox_id,
-        token_expires_at=now_epoch() + config.token_ttl_s,
-    )
+    # ``record`` stays None until the host-row registration DB write lands;
+    # the failure handler keys off it to pick the right teardown.
+    record: Host | None = None
     try:
+        record = await asyncio.to_thread(
+            host_store.register_managed_host,
+            host_id=host_id,
+            name=host_name,
+            owner=owner,
+            token=token,
+            provider=launcher.provider,
+            sandbox_id=sandbox_id,
+            token_expires_at=now_epoch() + config.token_ttl_s,
+        )
         workspace = await asyncio.to_thread(
             _start_host_in_sandbox,
             launcher,
@@ -1641,15 +1975,22 @@ async def _arm_and_start_host(
         )
         await _wait_for_host_online(host_store, host_id)
     except Exception as exc:
-        # Broad on purpose: any post-provision failure — launcher CLI
-        # errors, provider SDK exceptions (e.g. Modal's
-        # SandboxTerminated), raw network errors from the in-sandbox
-        # exec — must tear down the sandbox and revoke the armed token,
-        # or the sandbox leaks running until the provider's lifetime
-        # cap. Cleanup-then-reraise at a system boundary, not a
+        # Broad on purpose: any post-provision failure — the host-row
+        # registration DB write, launcher CLI errors, provider SDK
+        # exceptions (e.g. Modal's SandboxTerminated), raw network errors
+        # from the in-sandbox exec — must tear down the sandbox and revoke
+        # the armed token, or the sandbox leaks running until the provider's
+        # lifetime cap. Cleanup-then-reraise at a system boundary, not a
         # swallow: every path below re-raises as an HTTPException.
-        if keep_host_on_failure:
-            await _terminate_sandbox_best_effort(launcher, record)
+        if record is None:
+            # Registration itself failed: the sandbox is already provisioned
+            # but no host row exists to drive the row-based teardown, so reap
+            # the orphan sandbox directly by id (no token was stored yet).
+            await _terminate_sandbox_best_effort(launcher, sandbox_id, launcher.provider, host_id)
+        elif keep_host_on_failure:
+            await _terminate_sandbox_best_effort(
+                launcher, record.sandbox_id, record.sandbox_provider, record.host_id
+            )
             await asyncio.to_thread(host_store.revoke_launch_token, host_id)
         else:
             await terminate_managed_host(record, host_store, config)
@@ -1726,10 +2067,13 @@ def _start_host_in_sandbox(
     # caller's _wait_for_host_online poll resolves it.
     if on_stage is not None:
         on_stage("starting")
+    # The launch token is sensitive, so it rides run_background's secret_env
+    # (not the inline command): a provider whose exec transport records the
+    # command — kubernetes audit-logs the exec request URI — delivers it out
+    # of band. The host id / name are not sensitive and stay inline.
     env_prefix = " ".join(
         f"{key}={shlex.quote(value)}"
         for key, value in (
-            (HOST_TOKEN_ENV_VAR, token),
             (HOST_ID_ENV_VAR, host_id),
             (HOST_NAME_ENV_VAR, host_name),
         )
@@ -1738,6 +2082,7 @@ def _start_host_in_sandbox(
         sandbox_id,
         f"{env_prefix} omnigent host --server {shlex.quote(server_url)}",
         log_path=_HOST_LOG_PATH,
+        secret_env={HOST_TOKEN_ENV_VAR: token},
     )
     return workspace
 
@@ -1868,31 +2213,39 @@ async def terminate_managed_host(
         when managed hosts are no longer configured.
     """
     launcher = _launcher_for_teardown(host, config)
-    await _terminate_sandbox_best_effort(launcher, host)
+    await _terminate_sandbox_best_effort(
+        launcher, host.sandbox_id, host.sandbox_provider, host.host_id
+    )
     await asyncio.to_thread(host_store.delete_host, host.host_id)
 
 
 async def _terminate_sandbox_best_effort(
     launcher: SandboxLauncher | None,
-    host: Host,
+    sandbox_id: str | None,
+    provider: str | None,
+    host_id: str,
 ) -> None:
     """
-    Terminate a managed host's sandbox without touching its row.
+    Terminate a provisioned sandbox without touching any host row.
 
     Best-effort by design: termination failures (or a
     missing/mismatched launcher after a config change) are logged, not
     raised — the provider's lifetime cap reaps stragglers, and callers
-    (session delete, launch-failure cleanup, relaunch) must not be
-    blocked by provider hiccups.
+    (session delete, launch-failure cleanup, relaunch, and a registration
+    failure that never minted a host row) must not be blocked by provider
+    hiccups. Takes the sandbox identity as primitives (not a ``Host``) so
+    it can also reap an orphan sandbox whose registration failed.
 
     :param launcher: Provider-matched launcher from
         :func:`_launcher_for_teardown`, or ``None`` when no matching
         launcher is available (logged, nothing terminated).
-    :param host: The host whose ``sandbox_id`` names the sandbox.
+    :param sandbox_id: The provisioned sandbox to terminate, or ``None``.
+    :param provider: The sandbox provider name (for diagnostics).
+    :param host_id: The host identity the sandbox backs (for diagnostics).
     """
-    if launcher is not None and host.sandbox_id is not None:
+    if launcher is not None and sandbox_id is not None:
         try:
-            await asyncio.to_thread(launcher.terminate, host.sandbox_id)
+            await asyncio.to_thread(launcher.terminate, sandbox_id)
         except Exception:  # noqa: BLE001 — deliberate broad catch: this is a
             # provider-API boundary on a cleanup path. The provider SDK can
             # fail here in many shapes (auth/config ClickException, network
@@ -1902,15 +2255,15 @@ async def _terminate_sandbox_best_effort(
             # the launch token), which only we can do.
             _logger.warning(
                 "Failed to terminate managed sandbox %s (provider=%s) for host %s",
-                host.sandbox_id,
-                host.sandbox_provider,
-                host.host_id,
+                sandbox_id,
+                provider,
+                host_id,
                 exc_info=True,
             )
     else:
         _logger.warning(
             "No launcher available for managed sandbox provider %s; "
             "sandbox %s must be deleted with the provider's own tooling",
-            host.sandbox_provider,
-            host.sandbox_id,
+            provider,
+            sandbox_id,
         )

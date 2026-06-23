@@ -901,6 +901,29 @@ async def test_launch_success_registers_host_and_returns_workspace(db_uri: str) 
     assert resolved.host_id == result.host_id
     # Nothing was torn down on the success path.
     assert fake.terminated == []
+    # The launcher is closed (its connection pool released) even on the
+    # SUCCESS path — the leak the existing terminate-close tests missed,
+    # since terminate builds a different launcher.
+    assert fake.close_count == 1
+
+
+async def test_launch_closes_launcher_on_failure(db_uri: str) -> None:
+    """
+    The launcher is also closed on the FAILURE path (the close is in
+    launch_managed_host's finally), so a failed launch can't leak the pool
+    either.
+    """
+    host_store = HostStore(db_uri)
+    fake = FakeSandboxLauncher(fail_on_host_start=True)
+
+    with pytest.raises(HTTPException):
+        await launch_managed_host(
+            config=_injected_config(fake),
+            owner=_OWNER,
+            host_store=host_store,
+        )
+
+    assert fake.close_count == 1
 
 
 async def test_launch_with_injected_custom_launcher(db_uri: str) -> None:
@@ -1004,6 +1027,32 @@ async def test_launch_host_start_failure_terminates_and_deletes_host(db_uri: str
     assert exc.value.status_code == 502
     assert "simulated in-sandbox host start failure" in exc.value.detail
     assert fake.terminated == ["sb-fake-1"]
+    assert host_store.list_hosts(_OWNER) == []
+
+
+async def test_launch_registration_failure_terminates_orphan_sandbox(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    If the host-row registration DB write fails AFTER the sandbox is
+    provisioned, the orphan sandbox must be torn down (no leaked paid /
+    credential-bearing compute) — there is no host row to drive the
+    row-based teardown, so it is reaped by sandbox id — and no row remains.
+    """
+    fake = FakeSandboxLauncher()
+    host_store = HostStore(db_uri)
+
+    def _fail_register(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("simulated registration DB failure")
+
+    monkeypatch.setattr(host_store, "register_managed_host", _fail_register)
+
+    with pytest.raises(HTTPException) as exc:
+        await launch_managed_host(
+            config=_injected_config(fake), owner=_OWNER, host_store=host_store
+        )
+    assert exc.value.status_code == 502
+    assert fake.terminated == ["sb-fake-1"]  # orphan sandbox reaped by id
     assert host_store.list_hosts(_OWNER) == []
 
 

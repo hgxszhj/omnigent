@@ -14,6 +14,7 @@ App OAuth dance, host registration) lives in ``bootstrap``.
 
 from __future__ import annotations
 
+import shlex
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from typing import TYPE_CHECKING, ClassVar
 import click
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
     from pathlib import Path
 
 
@@ -258,7 +259,12 @@ class SandboxLauncher(ABC):
         """
 
     def run_background(
-        self, sandbox_id: str, command: str, *, log_path: str = "/tmp/omnigent-host.log"
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        log_path: str = "/tmp/omnigent-host.log",
+        secret_env: Mapping[str, str] | None = None,
     ) -> RemoteCommandResult:
         """
         Start *command* as a detached background process in the sandbox.
@@ -268,18 +274,57 @@ class SandboxLauncher(ABC):
         processes are reaped on exec return (e.g. OpenShell) override this
         to hold the exec stream open instead.
 
+        *secret_env* carries sensitive name → value env entries (e.g. the
+        managed launch token) the process needs. The default prepends them
+        to the command as ``KEY=<quoted value>`` — fine for providers whose
+        exec transport keeps the command off any recorded surface. Providers
+        whose transport records the command (e.g. the kubernetes
+        ``pods/exec`` request URI, which audit logging captures) override
+        this to deliver *secret_env* out of band so the values never enter
+        it.
+
         :param sandbox_id: Target sandbox.
         :param command: Shell command to background, e.g.
             ``"ENV=val omnigent host --server https://…"``.
         :param log_path: Where stdout/stderr of the backgrounded process
             are redirected inside the sandbox.
+        :param secret_env: Sensitive env entries to make available to the
+            backgrounded process, or ``None`` for none.
         :returns: A synthetic result with ``stdout="launched\\n"`` on success.
         :raises click.ClickException: If the launch command fails.
         """
+        if secret_env:
+            prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in secret_env.items())
+            command = f"{prefix} {command}"
+        # Run *command* through a shell: it carries a leading ``ENV=val`` prefix
+        # that must be applied as environment assignments. ``nohup`` execs its
+        # first argument directly, so ``nohup ENV=val cmd`` would try to run the
+        # assignment as a program — wrap in ``bash -lc`` (which also puts the
+        # host CLI on PATH) so the prefix takes effect.
         return self.run(
             sandbox_id,
-            f"setsid nohup {command} > {log_path} 2>&1 < /dev/null & echo launched",
+            f"setsid nohup bash -lc {shlex.quote(command)} "
+            f"> {log_path} 2>&1 < /dev/null & echo launched",
         )
+
+    def reap_orphan_sandboxes(self, live_sandbox_ids: set[str], *, min_age_s: float) -> int:
+        """
+        Delete provider sandboxes that no live host row references.
+
+        A best-effort garbage collector for sandboxes orphaned by a server
+        crash between :meth:`provision` and host-row registration (no row,
+        no token — nothing else reaps them). The default is a no-op for
+        providers that have their own platform lifetime cap; providers
+        without one (e.g. kubernetes Pods) override it.
+
+        :param live_sandbox_ids: Sandbox ids still referenced by a host
+            row — these are never deleted.
+        :param min_age_s: Only delete sandboxes at least this old, so a
+            sandbox mid-launch (provisioned but not yet registered) is not
+            reaped out from under its own in-flight launch.
+        :returns: The number of orphan sandboxes deleted.
+        """
+        return 0
 
     def put(self, sandbox_id: str, local_path: Path, remote_path: str) -> None:
         """
@@ -415,6 +460,28 @@ class SandboxLauncher(ABC):
             support wheel installs.
         """
         raise self._capability_error("install shipped wheels")
+
+    def close(self) -> None:
+        """
+        Release any process-level resources the launcher holds (HTTP
+        connection pools, API clients, …).
+
+        Optional lifecycle hook: the default is a no-op, so providers that
+        hold nothing per-instance inherit it harmlessly. Providers that
+        build a pooled client (e.g. the Kubernetes launcher's urllib3
+        ``ApiClient``) override it to close that pool. Callers that build a
+        launcher for a single managed operation (launch / relaunch /
+        teardown) should call this in a ``finally`` so the pool is released
+        on BOTH the success and the failure path.
+
+        Idempotent and best-effort: safe to call more than once, and
+        implementations must not raise (a close error must never mask the
+        operation's real result).
+        """
+        # Default: nothing to release. Providers holding a pooled client
+        # override this (the explicit return keeps it a deliberate no-op
+        # hook, not an unimplemented abstract method).
+        return
 
     def _capability_error(self, action: str) -> SandboxCapabilityError:
         """

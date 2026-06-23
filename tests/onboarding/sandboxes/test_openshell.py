@@ -165,6 +165,30 @@ def test_provision_env_passthrough_via_env_var(monkeypatch: pytest.MonkeyPatch) 
     assert created["env"] == {"OPENAI_API_KEY": "sk-test"}
 
 
+def test_run_background_inlines_secret_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    run_background accepts ``secret_env`` (the managed-launch path always passes
+    it) and inlines it as ``KEY=<quoted value>`` — OpenShell's exec transport
+    does not record the command on an audit-logged surface, so inlining is fine
+    (only the kubernetes provider overrides this to deliver secrets out of band).
+    A missing ``secret_env`` kwarg here would TypeError every OpenShell managed
+    launch.
+    """
+    fake = _FakeOpenShellAPI()
+    launcher = OpenShellSandboxLauncher()
+    monkeypatch.setattr(launcher, "_openshell", lambda: fake)
+
+    launcher.run_background(
+        "host",
+        "omnigent host --server https://s",
+        secret_env={"OMNIGENT_HOST_TOKEN": "tok-123"},
+    )
+
+    [(_name, command)] = fake.background_calls
+    bg_command = command[2]  # ["bash", "-lc", <bg_command>]
+    assert bg_command.startswith("OMNIGENT_HOST_TOKEN=tok-123 omnigent host")
+
+
 def test_provision_env_passthrough_missing_var_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """A configured but unset env name aborts before creating a sandbox."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

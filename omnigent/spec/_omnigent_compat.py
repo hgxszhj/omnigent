@@ -84,6 +84,7 @@ OMNIGENT_HARNESSES = frozenset(
         "cursor-native",
         "openai-agents",
         "open-responses",
+        "opencode",
         "pi",
         "pi-native",
         "qwen",

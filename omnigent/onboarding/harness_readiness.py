@@ -27,12 +27,24 @@ from __future__ import annotations
 import os
 
 from omnigent.harness_aliases import HARNESS_ALIASES, canonicalize_harness
-from omnigent.onboarding.harness_install import CURSOR_KEY, PI_KEY, QWEN_KEY, harness_cli_installed
+from omnigent.onboarding.harness_install import (
+    CURSOR_KEY,
+    OPENCODE_KEY,
+    PI_KEY,
+    QWEN_KEY,
+    harness_cli_installed,
+)
 from omnigent.onboarding.provider_config import (
     _EXECUTOR_TYPE_HARNESS_ALIASES,
     _HARNESS_FAMILY,
     PI_SURFACE,
 )
+
+# Surface name for OpenCode in the readiness map. Mirrors :data:`PI_SURFACE`
+# — both are CLI-backed harnesses without a single provider family, so they
+# carry their own surface keys rather than living under
+# :data:`_HARNESS_FAMILY`.
+OPENCODE_SURFACE = "opencode"
 
 # In-process SDK harnesses: no CLI binary, credentials resolved at runtime
 # from ambient/spec sources the daemon can't see. Never gated. Includes both
@@ -86,11 +98,16 @@ def _install_key(canonical: str) -> str:
     """Return the install-spec key whose CLI binary *canonical* requires.
 
     :param canonical: A canonical CLI-wrapping harness id keyed in
-        ``_HARNESS_FAMILY`` (e.g. ``"codex-native"``), or ``"pi"``.
+        ``_HARNESS_FAMILY`` (e.g. ``"codex-native"``), ``"pi"``, or
+        ``"opencode"``.
     :returns: ``"anthropic"`` / ``"openai"`` for the claude/codex CLIs,
-        :data:`~omnigent.onboarding.harness_install.PI_KEY` for pi, or
+        :data:`~omnigent.onboarding.harness_install.PI_KEY` for pi,
+        :data:`~omnigent.onboarding.harness_install.OPENCODE_KEY` for
+        opencode, or
         :data:`~omnigent.onboarding.harness_install.QWEN_KEY` for qwen.
     """
+    if canonical == OPENCODE_SURFACE:
+        return OPENCODE_KEY
     if canonical in _QWEN_HARNESSES:
         return QWEN_KEY
     return _HARNESS_FAMILY.get(canonical) or PI_KEY
@@ -143,6 +160,7 @@ def harness_is_configured(harness: str) -> bool:
     if (
         canonical not in _HARNESS_FAMILY
         and canonical not in _PI_HARNESSES
+        and canonical != OPENCODE_SURFACE
         and canonical not in _QWEN_HARNESSES
     ):
         # Unknown harness — the daemon has no install metadata for it, so
@@ -172,4 +190,5 @@ def configured_harness_map() -> dict[str, bool]:
     spellings.update(_CURSOR_NATIVE_HARNESSES)
     spellings.update(_QWEN_HARNESSES)
     spellings.add(CURSOR_KEY)
+    spellings.add(OPENCODE_SURFACE)
     return {spelling: harness_is_configured(spelling) for spelling in spellings}

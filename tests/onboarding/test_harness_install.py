@@ -16,6 +16,7 @@ from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, OPENAI_FAMILY
         (ANTHROPIC_FAMILY, "claude", "@anthropic-ai/claude-code"),
         (OPENAI_FAMILY, "codex", "@openai/codex"),
         (hi.PI_KEY, "pi", "@earendil-works/pi-coding-agent"),
+        (hi.OPENCODE_KEY, "opencode", "opencode-ai"),
         (hi.QWEN_KEY, "qwen", "@qwen-code/qwen-code"),
     ],
 )
@@ -86,6 +87,7 @@ def test_unknown_key_has_no_spec_and_is_not_installed() -> None:
         ("claude-native", "claude"),
         ("codex-native", "codex"),
         ("pi", "pi"),
+        ("opencode", "opencode"),
         # Native Cursor wraps the cursor-agent CLI (distinct from the SDK
         # ``cursor`` harness, which needs no binary — see the test below).
         ("cursor-native", "cursor-agent"),

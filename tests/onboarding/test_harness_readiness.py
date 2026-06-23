@@ -86,6 +86,7 @@ def test_sdk_and_unknown_harnesses_are_never_gated(
         "codex-native",
         "native-codex",
         "pi",
+        "opencode",
         "cursor-native",
         "native-cursor",
     ],
@@ -142,6 +143,7 @@ def test_configured_harness_map_covers_all_spellings(
         "antigravity",
         "agy",
         "google-antigravity",
+        "opencode",
         # Qwen harnesses
         "qwen",
         "qwen-code",
@@ -184,6 +186,7 @@ def test_configured_harness_map_gates_only_cli_harnesses(
         "codex-native",
         "native-codex",
         "pi",
+        "opencode",
         "cursor-native",
         "native-cursor",
         "qwen",

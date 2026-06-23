@@ -74,6 +74,21 @@ _HARNESS_MODULES: dict[str, str] = {
     # localharness binary; needs glibc >=~2.36). Drives Gemini 3.5 Flash by
     # default (also Claude / GPT-OSS), with Gemini API-key or Vertex AI auth.
     "antigravity": "omnigent.inner.antigravity_harness",
+    # Supervisor harness wrap. See
+    # omnigent/inner/databricks_supervisor_harness.py. Drives the Databricks
+    # Agent Bricks Supervisor API at
+    # ``{workspace}/ai-gateway/mlflow/v1/responses``. Differs from
+    # the SDK-wrapping harnesses above in that the inner executor
+    # has no third-party SDK dependency — it talks HTTP / SSE
+    # directly to the Databricks gateway.
+    "databricks_supervisor": "omnigent.inner.databricks_supervisor_harness",
+    # Rovo Dev harness wrap. See omnigent/inner/rovo_harness.py. Drives
+    # Atlassian Rovo Dev's ACP server (``acli rovodev acp``) over stdio.
+    # Like the SDK harnesses (and unlike ``*-native``), it owns its own ACP
+    # session rather than an on-disk TUI transcript.
+    "rovo-cli": "omnigent.inner.rovo_harness",
+    # User-facing alias accepted in specs / Omnigent harness dispatch.
+    "rovo": "omnigent.inner.rovo_harness",
 }
 
 __all__ = ["_HARNESS_MODULES"]

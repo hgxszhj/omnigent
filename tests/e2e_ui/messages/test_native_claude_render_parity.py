@@ -43,6 +43,8 @@ from .test_message_render_parity import (
 
 _log = logging.getLogger(__name__)
 
+pytestmark = pytest.mark.native_gateway
+
 _TERMINAL_VIEW = '[data-testid="terminal-view"]'
 # xterm.js routes all keystrokes through a hidden helper <textarea>; focusing it
 # and typing is how a user (and Playwright) drives the embedded TUI.

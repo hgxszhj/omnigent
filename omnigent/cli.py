@@ -8485,10 +8485,14 @@ def _prompt_install_harness(family: str) -> bool:
         themselves, the install fails, or they Esc — the caller returns to the
         harness picker.
     """
+    import os
+
     from omnigent.onboarding.configure_models import family_label
     from omnigent.onboarding.harness_install import (
         harness_install_command,
+        harness_install_spec,
         install_harness_cli,
+        user_npm_prefix_bin_dir,
     )
     from omnigent.onboarding.interactive import console, select
 
@@ -8514,6 +8518,18 @@ def _prompt_install_harness(family: str) -> bool:
         if install_harness_cli(family):
             console.print(f"  [green]✓ {label} installed[/green]")
             return True
+        # The install may have written the CLI into the user-owned npm prefix
+        # (the EACCES fallback) but that dir isn't on PATH, so the recheck can't
+        # see it. Detect that and give a PATH fix instead of "install failed".
+        spec = harness_install_spec(family)
+        bin_dir = user_npm_prefix_bin_dir()
+        if spec is not None and os.path.exists(os.path.join(bin_dir, spec.binary)):
+            console.print(
+                f"  [yellow]✓ {label} installed to {bin_dir}, but it isn't on your "
+                f"PATH.[/yellow] Add it, then re-open:\n"
+                f'    [bold]export PATH="{bin_dir}:$PATH"[/bold]'
+            )
+            return False
         console.print(
             f"  [red]Install failed.[/red] Run it manually, then re-open: [bold]{cmd}[/bold]"
         )

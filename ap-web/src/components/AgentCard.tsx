@@ -36,6 +36,8 @@ function iconForAgent(agent: AvailableAgent): ComponentType<SVGProps<SVGSVGEleme
   // qwen falls back to generic BotIcon for now; see docs/QWEN_FOLLOWUPS.md
   // Exact match — a substring check would false-match e.g. "openapi".
   if (agent.harness === "pi") return PiIcon;
+  // Kimi Code falls through to BotIcon for now — see docs/KIMI_FOLLOWUPS.md
+  // item 3 for the dedicated glyph follow-up.
   return BotIcon;
 }
 

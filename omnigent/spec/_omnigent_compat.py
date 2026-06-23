@@ -81,6 +81,8 @@ OMNIGENT_HARNESSES = frozenset(
         "codex",
         "codex-native",
         "cursor",
+        "databricks_supervisor",
+        "kimi",
         "cursor-native",
         "openai-agents",
         "open-responses",
@@ -91,7 +93,7 @@ OMNIGENT_HARNESSES = frozenset(
 )
 # User-facing aliases accepted in specs and normalized before runtime dispatch.
 OMNIGENT_HARNESS_ALIASES = frozenset(
-    {"claude", "native-pi", "openai-agents-sdk", "agy", "google-antigravity", "qwen-code"}
+    {"claude", "native-pi", "openai-agents-sdk", "agy", "google-antigravity", "kimi-code", "qwen-code"}
 )
 _OMNIGENT_ACCEPTED_HARNESSES = OMNIGENT_HARNESSES | OMNIGENT_HARNESS_ALIASES
 

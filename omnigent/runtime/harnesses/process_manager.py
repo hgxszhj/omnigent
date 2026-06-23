@@ -732,9 +732,10 @@ class HarnessProcessManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reaper_task
             self._reaper_task = None
-        # Snapshot then iterate — release mutates ``_entries``.
-        for conv_id in list(self._entries):
-            await self.release(conv_id)
+        # Snapshot then release all concurrently — release() takes
+        # _registry_lock per call and is self-contained, so concurrent
+        # gather is safe and avoids N×grace-period serial stalls.
+        await asyncio.gather(*[self.release(cid) for cid in list(self._entries)])
         # Best-effort cleanup of our instance dir. If a subprocess
         # we couldn't kill is still holding a socket file, the
         # rmtree leaves it behind; the next Omnigent boot's orphan
@@ -826,6 +827,12 @@ class HarnessProcessManager:
             stdout=None,
             stderr=None,
             env=effective_env,
+            # Own session/process group so _close_entry can group-kill the
+            # harness and any same-group children as a crash backstop,
+            # independent of the inner executor's close succeeding (O5). The
+            # child re-arms PR_SET_PDEATHSIG in-process after exec, which tracks
+            # the parent process and is unaffected by the new session.
+            start_new_session=(os.name == "posix"),
         )
         await _wait_for_socket_bind(process, socket_path, harness, conversation_id)
 
@@ -878,6 +885,16 @@ class HarnessProcessManager:
                 entry.process.kill()
                 await entry.process.wait()
         close_subprocess_transport(entry.process)
+        # Backstop (O5): the harness ran in its own session (start_new_session),
+        # so killpg its group to reap any same-group child the per-process
+        # SIGTERM/SIGKILL above (or a throwing inner-executor close) left behind.
+        # This targets ONLY the harness's own new-session group (pgid == the
+        # harness pid), never the runner's group. Codex inner children live in
+        # their OWN session and are covered by O1's atexit/signal reaper -- the
+        # two backstops are complementary.
+        if os.name == "posix" and entry.process.pid is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(entry.process.pid, signal.SIGKILL)
         # Best-effort socket cleanup. uvicorn's atexit usually
         # handles this when SIGTERM lands cleanly, but a
         # hard-killed runner won't.
